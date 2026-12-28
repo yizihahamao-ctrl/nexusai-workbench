@@ -1,0 +1,51 @@
+{
+  "timestamp": "2026-12-28T14:20:51.571464+00:00",
+  "sets": [
+    {
+      "name": "dev",
+      "verified": 38,
+      "latency_ms": {
+        "full": {
+          "p50": 281.1,
+          "p95": 323.24
+        },
+        "cold": {
+          "p50": 159.15,
+          "p95": 318.66
+        },
+        "repeat": {
+          "p50": 0.83,
+          "p95": 1.66
+        }
+      },
+      "batches": {
+        "skipped": 28,
+        "computed": 48,
+        "hits": 48
+      }
+    },
+    {
+      "name": "holdout",
+      "verified": 200,
+      "latency_ms": {
+        "full": {
+          "p50": 687.41,
+          "p95": 862.15
+        },
+        "cold": {
+          "p50": 690.49,
+          "p95": 805.16
+        },
+        "repeat": {
+          "p50": 1.42,
+          "p95": 1.8
+        }
+      },
+      "batches": {
+        "skipped": 17,
+        "computed": 383,
+        "hits": 383
+      }
+    }
+  ]
+}

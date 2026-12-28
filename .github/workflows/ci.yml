@@ -1,0 +1,32 @@
+name: NexusAI integration
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  compose:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      COMPOSE_ENV_FILES: .env.docker
+    steps:
+      - uses: actions/checkout@v4
+      - name: Initialize isolated environment
+        run: |
+          python3 deploy/init.py
+          docker compose config --quiet
+      - name: Build and start four services
+        run: docker compose up -d --build --wait --wait-timeout 180
+      - name: Run backend tests with temporary SQLite
+        run: docker compose exec -T api python -m pytest -q -p no:cacheprovider backend
+      - name: Verify through Nginx
+        run: |
+          python3 deploy/smoke.py
+          test "$(docker compose exec -T cache redis-cli DBSIZE)" -gt 0
+          docker compose stop cache
+          python3 -c "import json, urllib.request as u; assert json.load(u.urlopen('http://127.0.0.1:8080/api/health'))['cache']=='fallback'"
+      - name: Show service status
+        if: failure()
+        run: docker compose ps --all
+      - name: Tear down isolated CI services
+        if: always()
+        run: docker compose down

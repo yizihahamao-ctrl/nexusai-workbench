@@ -1,0 +1,84 @@
+# NexusAI · 知识库与智能体工作台
+
+NexusAI 用于在本地文档中查找证据、比较检索方法，并结合 CSV 数据生成可核对的报告。上传文字版 PDF、Markdown 或 TXT 后，可以从结果卡片直接定位到原文。安装依赖和模型后，检索实验、离线评测及数据分析都可以在本机运行，DeepSeek 问答可选。
+
+[快速启动](#快速启动) · [评测结果](#评测结果) · [使用与部署手册](docs/guide.md) · [测试集](backend/holdout.py)
+
+## 为什么会找错文档
+
+问“太阳能板除尘需要留什么证明”时，原版混合检索因匹配到“需要”，把《会话过期》排到了《组件清洁》之前。新版去除问句中的功能词，把“太阳能板”和“除尘”扩展为“光伏组件”和“清洁”，再对候选文本进行交叉编码。首位结果给出了需要保留清洁前后照片的依据。
+
+![同一问题下两种检索方案的查询改写、召回片段和得分](docs/images/lab.png)
+
+在「检索实验室」可以关闭改写或重排，调整分块、阈值与语义权重，逐项观察排名变化。实验修改只在本次请求内生效。
+
+## 评测结果
+
+[200 道合成测试题](backend/holdout.py)包含 42 篇短文、168 道单目标定位题和 32 道无关题。前三列指标以定位题为分母。无关题单独统计返回空结果的数量。
+
+| 策略 | 首位命中率 | Recall@5 | MRR@5 | 无关题返回空结果 |
+| --- | ---: | ---: | ---: | ---: |
+| 原版混合 | 66.7% | 75.6% | 0.704 | 6 / 32 |
+| 纯向量 | 78.6% | 87.5% | 0.825 | 26 / 32 |
+| 新版混合 | 87.5% | **94.6%** | **0.907** | 16 / 32 |
+| 新版混合加严格筛选 | 78.0% | 80.4% | 0.792 | **32 / 32** |
+
+新版在前五位找到目标文档的题数从 127 增至 159。严格筛选是看过首轮结果后新增的策略，进一步减少了无关片段，也少找到了 24 个正确目标。工作台默认最多返回 3 段，离线评测统一设为 5 段。这里衡量的是资料定位能力，生成答案的正确性仍需另外验证。
+
+![按策略查看检索质量、无关题及重排开销](docs/images/benchmark.png)
+
+**重排开销**　另一次[优化对照实验](benchmarks/optimization.json)逐题核对了开发集和测试集共 238 道题，返回片段、排序与得分全部一致。在其中 200 道测试题上，完整重排、清空缓存后的首次检索和立即重复查询的中位耗时分别为 687.41、690.49 和 1.42 ms。收益集中在相同候选批次的复用。实验未包含 HTTP、读库和生成耗时，与上面的[质量快照](benchmarks/retrieval-v2.json)分开采集。
+
+## 智能体如何核对数据
+
+选择「相邻突变」并运行示例。7 条温度记录中，最大相邻变化的绝对值为 8。10:00 至 11:00 升温 8 度，13:00 至 14:00 降温 8 度。工具按输入顺序取最早的一对。把检查上限从 60 调整为 63 后，超限记录从 2 条变为 1 条。
+
+![LangGraph 规划分析步骤并通过 MCP 调用统计工具](docs/images/planning.png)
+
+- LangGraph 根据目标关键词、检查上限和知识库开关选择步骤。三个只读 MCP 工具计算统计量、相邻变化与超限记录。临时传输错误最多重试一次。
+- 可选分析失败会在报告中标明缺失内容。基础统计失败会中止任务。历史报告可重开、查看来源和下载 Markdown。
+- 可选的模型解读使用工具提供的统计字段。系统检查引用编号和数字格式，未通过时隐藏解读。格式检查无法判定引文是否真正支持结论。
+
+## 快速启动
+
+本机开发环境使用 Windows、Python 3.13 和 Node.js 22。在仓库根目录的 PowerShell 中运行以下命令。首次安装需要联网下载依赖和两个 ONNX 模型。
+
+```powershell
+python -m venv .venv
+.venv/Scripts/python -m pip install -r backend/requirements.lock
+.venv/Scripts/python backend/download_model.py
+.venv/Scripts/python backend/download_reranker.py
+Set-Location frontend
+npm.cmd ci
+npm.cmd run build
+Set-Location ..
+.\start.cmd
+```
+
+打开 [本机工作台](http://127.0.0.1:8767) 注册演示账号。API 文档位于 [FastAPI Docs](http://127.0.0.1:8767/docs)。本机默认使用 SQLite。容器配置使用 PostgreSQL、Redis 和 Nginx，部署说明见[使用手册](docs/guide.md)。
+
+## 代码导航
+
+| 模块 | 实现 |
+| --- | --- |
+| [工作台](frontend/src/App.vue) | Vue 3、TypeScript、流式会话、文档引用定位 |
+| [服务入口](backend/main.py) | FastAPI、SQLAlchemy、按账号隔离的文档与报告 |
+| [检索](backend/advanced.py) | BM25、BGE 向量检索、加权 RRF、ONNX 交叉编码、弱证据过滤 |
+| [批次缓存](backend/rerank_cache.py) | 按账号、问题和有序候选划分，限制容量，合并并发重复推理 |
+| [智能体](backend/workflow.py) | LangGraph 条件路由、[MCP 工具](backend/analysis_tools.py)、[报告校验](backend/grounding.py) |
+
+## 复现实验
+
+```powershell
+.venv/Scripts/python -m pytest -q
+.venv/Scripts/python browser_test.py
+.venv/Scripts/python -m backend.validate_search
+.venv/Scripts/python -m backend.verify_optimization
+.venv/Scripts/python -m backend.benchmark --in-process
+```
+
+浏览器测试需安装 Edge，使用临时数据库和 8766 端口。最后一项通过进程内 ASGI 传输测试检索接口，省略 `--in-process` 可改用本机 HTTP。评测命令会更新对应的本地 JSON 快照。
+
+## 使用边界
+
+项目适合个人电脑和小型知识库。当前按账号扫描向量，长文档首次建索引可能较慢。扫描版 PDF 需要先做 OCR。云端模式可能将问题、选中的证据或汇总值发送至模型服务并产生费用。配置示例见 [.env.example](.env.example)，请勿提交实际密钥、个人文档或数据库。
