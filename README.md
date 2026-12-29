@@ -4,7 +4,7 @@
 
 **FastAPI** · **Vue 3** · **BGE** · **ONNX Runtime** · **LangGraph** · **MCP**
 
-[在线体验检索](https://yizihahamao-ctrl.github.io/yizihahamao-ctrl/demo.html) · [快速启动](#快速启动) · [双实例与云端部署](docs/cluster.md) · [评测结果](#评测结果) · [智能体示例](#智能体如何核对数据) · [代码导航](#代码导航) · [部署手册](docs/guide.md)
+[在线体验检索](https://yizihahamao-ctrl.github.io/yizihahamao-ctrl/demo.html) · [快速启动](#快速启动) · [双实例与云端部署](docs/cluster.md) · [评测结果](#评测结果) · [记忆与调用链](docs/guide.md#智能体长期记忆和调用链) · [智能体示例](#智能体如何核对数据) · [代码导航](#代码导航) · [部署手册](docs/guide.md)
 
 > 在 168 道合成定位题上，混合检索的 Recall@5 从 **75.6% 提升至 94.6%**。对照组与新版分别命中 127 和 159 道。安装依赖和模型后，可在本地复现实验，无需 DeepSeek 密钥。
 

@@ -9,7 +9,8 @@ from anyio import BrokenResourceError, ClosedResourceError, EndOfStream
 from langgraph.graph import StateGraph, START, END
 from mcp.shared.memory import create_connected_server_and_client_session
 from pydantic import BaseModel, Field
-from backend import model
+from backend import model, agent_store
+from contextlib import nullcontext
 from backend.grounding import fact_slots, fill_summary
 from backend.analysis_tools import tools, parse_csv
 
@@ -99,9 +100,10 @@ async def run_tool(name, **args):
         raise ToolFailure(name, 0, "工具未获准调用")
     for attempt in range(1, MAX_ATTEMPTS + 1):
         try:
-            data = await asyncio.wait_for(call_tool(name, **args), timeout=TOOL_TIMEOUT)
-            if not isinstance(data, dict) or not READ_ONLY[name].issubset(data):
-                raise ValueError("缺少输出字段")
+            with agent_store.child("mcp." + name, attempt=attempt):
+                data = await asyncio.wait_for(call_tool(name, **args), timeout=TOOL_TIMEOUT)
+                if not isinstance(data, dict) or not READ_ONLY[name].issubset(data):
+                    raise ValueError("缺少输出字段")
             return data, attempt
         except Exception as exc:
             # AnyIO 的任务组可能会包装异常。混有业务错误时不能重复执行。
@@ -149,7 +151,7 @@ def render(job, s):
     return "\n\n".join(lines)
 
 
-async def execute(job, search, key="", model_name=""):
+async def execute(job, search, key="", model_name="", *, trace=None):
     metric, _, values = parse_csv(job.csv_text)
     if job.cloud and not key:
         raise ValueError("此账号未配置模型")
@@ -157,10 +159,13 @@ async def execute(job, search, key="", model_name=""):
         messages = [{"role": "system", "content": system},
                     {"role": "user", "content": json.dumps(data, ensure_ascii=False)}]
         answer = ""
-        async for delta in model.stream(key, model_name, messages):
-            answer += delta.get("delta", "")
-        if not answer.strip():
-            raise ValueError("空回复")
+        with agent_store.child("model.stream") as span:
+            async for delta in model.stream(key, model_name, messages):
+                answer += delta.get("delta", "")
+                if delta.get("usage"):
+                    span["tokens"] = int(delta["usage"]["total_tokens"])
+            if not answer.strip():
+                raise ValueError("空回复")
         return answer.strip()
 
     async def plan(s):
@@ -200,7 +205,9 @@ async def execute(job, search, key="", model_name=""):
                     detail=f"check_limit · {alerts['count']} 条超过上限")
 
     async def retrieve(s):
-        sources = await asyncio.to_thread(search, s["query"])
+        with agent_store.child("retrieval.rank") as span:
+            sources = await asyncio.to_thread(search, s["query"])
+            span["hits"] = len(sources)
         return dict(sources=sources, detail=f"混合检索 · 找到 {len(sources)} 个片段")
 
     async def write(s):
@@ -232,7 +239,10 @@ async def execute(job, search, key="", model_name=""):
     def timed(fn):
         async def node(state):
             start = time.perf_counter()
-            result = await fn(state)
+            with trace.span(fn.__name__) if trace else nullcontext({}) as span:
+                result = await fn(state)
+                if result.get("warning") or result.get("verification", {}).get("status") == "warning":
+                    span["status"] = "warning"
             return dict(result, ms=round((time.perf_counter()-start)*1000))
         return node
 

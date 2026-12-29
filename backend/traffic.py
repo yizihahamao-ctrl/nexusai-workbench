@@ -12,7 +12,7 @@ from starlette.responses import JSONResponse
 
 AUTH = {"/api/register", "/api/login"}
 WORK = {"/api/docs", "/api/search", "/api/lab/search", "/api/chat",
-        "/api/stream", "/api/agents/run"}
+        "/api/stream", "/api/agents/run", "/api/memories", "/api/memories/recall"}
 log = logging.getLogger("uvicorn.error")
 
 
@@ -77,6 +77,7 @@ class TrafficMiddleware:
         if scope["method"] == "POST":
             group = "auth" if path in AUTH else "work" if path in WORK else "other"
         rid = secrets.token_hex(12)
+        scope.setdefault("state", {})["request_id"] = rid
         started = monotonic()
         status, completed = 500, False
 

@@ -6,7 +6,7 @@ import json
 import httpx
 from typing import Literal
 from fastapi.responses import StreamingResponse
-from backend import advanced, model, retrieval, workflow, lab
+from backend import agent_store, advanced, model, retrieval, workflow, lab
 from backend.traffic import Traffic, TrafficMiddleware
 from backend.grounding import citation_warning
 import os
@@ -55,6 +55,7 @@ chats = Table("user_chats", meta, Column("owner", Integer, nullable=False, index
 reports = Table("user_reports", meta, Column("id", Integer, primary_key=True),
                 Column("owner", Integer, nullable=False, index=True),
                 Column("goal", Text), Column("created", Text), Column("events", JSON))
+memories, traces = agent_store.tables(meta)
 chunks = retrieval.index_table(meta)
 with engine.begin() as connection:
     if engine.dialect.name == "postgresql":
@@ -435,8 +436,28 @@ def read_report(key: int, user=Depends(require_user)):
     return result
 
 
+@app.get("/api/memories")
+def list_memories(user=Depends(require_user)):
+    return agent_store.preferences(engine, memories, user.id)
+
+
+@app.post("/api/memories")
+def save_memory(job: workflow.Job, user=Depends(require_user)):
+    return agent_store.preferences(engine, memories, user.id, job, save=True)
+
+
+@app.post("/api/memories/recall")
+def recall_memory(job: workflow.Job, user=Depends(require_user)):
+    return agent_store.preferences(engine, memories, user.id, job)
+
+
+@app.get("/api/traces")
+def list_traces(user=Depends(require_user)):
+    return agent_store.recent(engine, traces, user.id)
+
+
 @app.post("/api/agents/run")
-def run_agents(job: workflow.Job, user=Depends(require_user)):
+def run_agents(request: Request, job: workflow.Job, user=Depends(require_user)):
     if not job.goal.strip():
         raise HTTPException(400, "请输入任务目标")
     try:
@@ -452,28 +473,39 @@ def run_agents(job: workflow.Job, user=Depends(require_user)):
 
     async def events():
         history = []
+        trace = agent_store.Trace(request.state.request_id)
         try:
-            async for event in workflow.execute(job, retrieve, key if job.cloud else "", name):
+            async for event in workflow.execute(job, retrieve, key if job.cloud else "", name, trace=trace):
+                event["request_id"] = trace.data["request_id"]
                 history.append(event)
                 yield json.dumps(event, ensure_ascii=False) + "\n"
             with engine.begin() as db:
                 rid = db.execute(insert(reports).values(owner=user.id, goal=job.goal, events=history,
                     created=datetime.now(timezone.utc).isoformat())).inserted_primary_key[0]
+            degraded = any(e.get("warning") or e.get("verification", {}).get("status") == "warning"
+                           for e in history)
+            trace.data.update(status="warning" if degraded else "ok", report_id=rid)
             yield json.dumps({"id": rid}) + "\n"
         except workflow.ToolFailure as exc:
+            trace.data.update(status="error", error="ToolFailure")
             yield json.dumps({"error": f"{exc}。基础统计未完成，未保存报告。", "tool": exc.tool,
                               "attempts": exc.attempts}, ensure_ascii=False) + "\n"
         except Exception as exc:
+            trace.data.update(status="error", error=type(exc).__name__)
             import logging
             logging.getLogger("uvicorn.error").error("Workflow failed: %s", type(exc).__name__)
             yield json.dumps({"error": "任务中断，未保存报告。请检查模型配置或重试本地模式。"}) + "\n"
+
+        finally:
+            trace.persist(engine, traces, user.id)
 
     return StreamingResponse(events(), media_type="application/x-ndjson", headers={"X-Accel-Buffering":"no"})
 
 
 @app.delete("/api/{kind}/{key}")
 def remove(kind: str, key: int, user=Depends(require_user)):
-    table = {"docs": docs, "chats": chats, "reports": reports}.get(kind)
+    table = {"docs": docs, "chats": chats, "reports": reports,
+             "memories": memories, "traces": traces}.get(kind)
     if table is None:
         raise HTTPException(404)
     with engine.begin() as db:
