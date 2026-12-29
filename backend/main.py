@@ -1,3 +1,7 @@
+import asyncio
+from contextlib import asynccontextmanager, suppress
+from backend.cluster import build_cluster, RedisError
+from sqlalchemy import text as sql_text
 import json
 import httpx
 from typing import Literal
@@ -24,7 +28,21 @@ from pypdf import PdfReader
 from sqlalchemy import create_engine, MetaData, Column, Integer, Text, Table, JSON, select, insert, update, delete
 
 ROOT = Path(__file__).resolve().parents[1]
-engine = create_engine(os.getenv("DATABASE_URL") or f"sqlite:///{ROOT / 'accounts.db'}", pool_pre_ping=True)
+public_host = os.getenv("PUBLIC_HOST") or os.getenv("RENDER_EXTERNAL_HOSTNAME")
+db_url = os.getenv("DATABASE_URL") or f"sqlite:///{ROOT / 'accounts.db'}"
+db_url = re.sub(r"^postgres(?:ql)?://", "postgresql+psycopg://", db_url)
+signing = os.getenv("SESSION_SECRET", "")
+invite = os.getenv("REGISTRATION_CODE", "")
+if public_host:
+    if not re.fullmatch(r"[a-z0-9][a-z0-9.-]*", public_host):
+        raise RuntimeError("Expected a public hostname without scheme or port")
+    if not db_url.startswith("postgresql+psycopg://") or not os.getenv("CLUSTER_REDIS_URL"):
+        raise RuntimeError("Public mode requires PostgreSQL and shared admission")
+    if len(invite) < 16 or len(os.getenv("METRICS_TOKEN", "")) < 32:
+        raise RuntimeError("Missing registration code or metrics token")
+if (signing or os.getenv("CLUSTER_REDIS_URL") or public_host) and len(signing) < 32:
+    raise RuntimeError("SESSION_SECRET must be shared and at least 32 characters")
+engine = create_engine(db_url, pool_pre_ping=True)
 meta = MetaData()
 users = Table("accounts", meta, Column("id", Integer, primary_key=True),
               Column("username", Text, unique=True, nullable=False),
@@ -38,20 +56,42 @@ reports = Table("user_reports", meta, Column("id", Integer, primary_key=True),
                 Column("owner", Integer, nullable=False, index=True),
                 Column("goal", Text), Column("created", Text), Column("events", JSON))
 chunks = retrieval.index_table(meta)
-meta.create_all(engine)
+with engine.begin() as connection:
+    if engine.dialect.name == "postgresql":
+        connection.execute(sql_text("SELECT pg_advisory_xact_lock(67492031)"))
+    meta.create_all(connection)
 SAMPLES = [
             dict(name="产品迭代会议纪要.txt", content="示例会议纪要｜12 月 18 日\n本次迭代优先支持文档上传和历史对话。\n行动项：周三前由产品组整理用户反馈，周五由开发组演示知识库检索。"),
             dict(name="AgentPV 光伏运维手册.md", content="示例运维记录\n光伏监测平台记录电压、电流和设备温度。\n温度告警会记录设备编号、采样时间和温度曲线。\n值班人员可在告警中心查看历史记录。"),
             dict(name="NexusAI 快速入门.md", content="示例文档｜NexusAI 快速入门\n上传文档后，输入关键词即可查找原文。\n支持上传 PDF、Markdown 和 TXT，单个文件最大 5 MB。\n对话记录与文档保存在本地数据库，删除文档不会清除历史对话中的摘录。")
 ]
-app = FastAPI(title="NexusAI 本地工作台")
+traffic = Traffic(int(os.getenv("AUTH_PER_MINUTE", "30")), int(os.getenv("MAX_ACTIVE_WORK", "4")))
+cluster = build_cluster(traffic)
 
 
-app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost", "testserver"])
+@asynccontextmanager
+async def lifespan(app):
+    if cluster is None:
+        yield
+        return
+    task = asyncio.create_task(cluster.heartbeat(traffic))
+    try:
+        yield
+    finally:
+        task.cancel()
+        with suppress(asyncio.CancelledError):
+            await task
+        await cluster.close()
+
+
+app = FastAPI(title="NexusAI 工作台", lifespan=lifespan)
+
+
+app.add_middleware(TrustedHostMiddleware, allowed_hosts=[public_host, "127.0.0.1"] if public_host else ["127.0.0.1", "localhost", "testserver"])
 hasher = PasswordHasher()
 dummy = hasher.hash(secrets.token_urlsafe())
 # 单进程本地服务重启后要求重新登录。
-secret = secrets.token_bytes(32)
+secret = signing.encode() if signing else secrets.token_bytes(32)
 ttl = 8 * 3600
 cookie = os.getenv("SESSION_COOKIE", "nexus_session")
 
@@ -59,6 +99,7 @@ cookie = os.getenv("SESSION_COOKIE", "nexus_session")
 class Credentials(BaseModel):
     username: str
     password: str
+    invite: str = ""
 
 
 def require_user(request: Request):
@@ -81,12 +122,14 @@ def require_user(request: Request):
 def issue(response, username, session):
     token = jwt.encode({"sub": username, "exp": int(time.time()) + ttl, "jti": session},
                        secret, algorithm="HS256")
-    response.set_cookie(cookie, token, max_age=ttl, httponly=True, samesite="strict", path="/api")
+    response.set_cookie(cookie, token, max_age=ttl, httponly=True, secure=bool(public_host), samesite="strict", path="/api")
     return {"username": username}
 
 
 @app.post("/api/register", status_code=201)
 def register(data: Credentials, response: Response):
+    if invite and not secrets.compare_digest(data.invite.encode(), invite.encode()):
+        raise HTTPException(403, "请输入有效的注册邀请码")
     username = data.username.strip().lower()
     if not re.fullmatch(r"[a-z0-9_一-鿿]{2,24}", username):
         raise HTTPException(400, "用户名需为 2–24 个汉字、英文字母、数字或下划线")
@@ -134,7 +177,8 @@ def logout(response: Response, user=Depends(require_user)):
 @app.middleware("http")
 async def local_write(request: Request, call_next):
     # 拒绝外部站点发起的浏览器写请求
-    if request.method != "GET" and request.headers.get("origin", str(request.base_url).rstrip("/")) != str(request.base_url).rstrip("/"):
+    origin = f"https://{public_host}" if public_host else str(request.base_url).rstrip("/")
+    if request.method != "GET" and request.headers.get("origin", origin) != origin:
         from fastapi.responses import JSONResponse
         return JSONResponse({"detail": "不允许跨站写入"}, status_code=403)
     response = await call_next(request)
@@ -143,21 +187,35 @@ async def local_write(request: Request, call_next):
 
 
 
-traffic = Traffic(int(os.getenv("AUTH_PER_MINUTE", "30")), int(os.getenv("MAX_ACTIVE_WORK", "4")))
-app.add_middleware(TrafficMiddleware, traffic=traffic)
+app.add_middleware(TrafficMiddleware, traffic=traffic, cluster=cluster)
 
 
 @app.get("/api/metrics", include_in_schema=False)
-def metrics(request: Request):
+async def metrics(request: Request):
     key = os.getenv("METRICS_TOKEN")
     if not key or not secrets.compare_digest(request.headers.get("authorization", "").encode(),
                                              ("Bearer " + key).encode()):
         raise HTTPException(404)
+    if cluster:
+        try:
+            return await cluster.snapshot(traffic)
+        except RedisError:
+            raise HTTPException(503, "集群监控不可用")
     return traffic.snapshot()
 
 
 @app.get("/api/health")
-def health(response: Response):
+async def health(response: Response):
+    if cluster:
+        try:
+            await cluster.redis.ping()
+        except RedisError:
+            response.status_code = 503
+            return {"status": "unavailable"}
+    return await asyncio.to_thread(storage_health, response)
+
+
+def storage_health(response: Response):
     try:
         with engine.connect() as db:
             db.execute(select(1))
@@ -420,6 +478,7 @@ def remove(kind: str, key: int, user=Depends(require_user)):
         raise HTTPException(404)
     with engine.begin() as db:
         if kind == "docs":
+            db.execute(select(docs.c.id).where(docs.c.id == key, docs.c.owner == user.id).with_for_update())
             db.execute(delete(chunks).where(chunks.c.owner == user.id, chunks.c.doc == key))
         if not db.execute(delete(table).where(table.c.id == key, table.c.owner == user.id)).rowcount:
             raise HTTPException(404)

@@ -111,8 +111,10 @@ def indexed(engine, table, docs, owner, doc):
                               embedding=vectors[i].astype("<f4").tobytes())
                          for i, (page, text) in enumerate(pieces)]
                 with engine.begin() as db:
-                    current = db.scalar(select(docs.c.content).where(docs.c.id == row.id, docs.c.owner == owner))
-                    if current == row.content:
+                    current = db.scalar(select(docs.c.content).where(docs.c.id == row.id, docs.c.owner == owner).with_for_update())
+                    existing = db.scalar(select(table.c.doc).where(
+                        table.c.owner == owner, table.c.doc == row.id).limit(1))
+                    if current == row.content and existing is None:
                         db.execute(insert(table), parts)
     with engine.connect() as db:
         return [dict(r) for r in db.execute(query).mappings()]

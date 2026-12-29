@@ -1,4 +1,4 @@
-"""Single-process admission control and end-to-end ASGI timing."""
+"""Local and distributed admission control and end-to-end ASGI timing."""
 import json
 import logging
 import math
@@ -7,6 +7,7 @@ from collections import Counter, deque
 from threading import Lock
 from time import monotonic
 
+from redis.exceptions import RedisError
 from starlette.responses import JSONResponse
 
 AUTH = {"/api/register", "/api/login"}
@@ -43,16 +44,16 @@ class Traffic:
                 self.active += 1
             return 0
 
-    def finish(self, group, status, elapsed, retry, completed):
+    def finish(self, group, status, elapsed, retry, completed, admitted=True):
         with self.lock:
-            if group == "work" and not retry:
+            if admitted and group == "work" and not retry:
                 self.active -= 1
             self.counts[f"{group}.{status // 100}xx"] += 1
             if retry:
                 self.counts["limited"] += 1
             if not completed:
                 self.counts["incomplete"] += 1
-            if group == "work" and not retry and completed:
+            if admitted and group == "work" and not retry and completed:
                 self.times.append(elapsed)
 
     def snapshot(self):
@@ -63,7 +64,8 @@ class Traffic:
 
 
 class TrafficMiddleware:
-    def __init__(self, app, traffic):
+    def __init__(self, app, traffic, cluster=None):
+        self.cluster = cluster
         self.app = app
         self.traffic = traffic
 
@@ -87,7 +89,18 @@ class TrafficMiddleware:
             if message["type"] == "http.response.body" and not message.get("more_body"):
                 completed = True
 
-        retry = self.traffic.admit(group)
+        if self.cluster is not None:
+            try:
+                retry = await self.cluster.admit(group, rid)
+            except RedisError:
+                self.traffic.finish(group, 503, 0, False, True, admitted=False)
+                response = JSONResponse({"detail": "共享限流暂不可用"}, 503,
+                                        headers={"Retry-After": "5", "Cache-Control": "no-store"})
+                return await response(scope, receive, observe)
+            if not retry and group == "work":
+                retry = self.traffic.admit(group)
+        else:
+            retry = self.traffic.admit(group)
         try:
             if retry:
                 response = JSONResponse({"detail": "请求繁忙，请稍后重试"}, 429,

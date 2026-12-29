@@ -32,7 +32,7 @@ const nav=[['工作台',LayoutDashboard],['智能体',Sparkles],['知识库',Lib
 const page=ref('工作台'),input=ref(''),filter=ref(''),busy=ref(false),ready=ref(false)
 const dark=ref(localStorage.theme==='dark'),side=ref(innerWidth>760),name=ref('')
 const account=ref<{id:number,username:string}>(),checking=ref(true),registering=ref(false)
-const username=ref(''),password=ref(''),repeat=ref(''),error=ref(''),visible=ref(false)
+const invite=ref(''),username=ref(''),password=ref(''),repeat=ref(''),error=ref(''),visible=ref(false)
 const channel=new BroadcastChannel('nexus-auth')
 channel.onmessage=()=>location.reload()
 const tokens=computed(()=>active.value?.messages.reduce((sum,m)=>sum+(m.usage?.total_tokens||0),0))
@@ -55,8 +55,8 @@ async function authenticate(){
  }
  busy.value=true
  try{
-  await api(registering.value?'register':'login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({username:username.value,password:password.value})})
-  password.value=repeat.value='';visible.value=false;registering.value=false
+  await api(registering.value?'register':'login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({username:username.value,password:password.value,invite:registering.value?invite.value:undefined})})
+  invite.value=password.value=repeat.value='';visible.value=false;registering.value=false
   await refresh();channel.postMessage('change')
  }catch(e){error.value=e instanceof Error?e.message:'连接失败'}
  finally{busy.value=false}
@@ -202,10 +202,10 @@ const shortcuts=[
 <label for="password">密码</label>
 <div class="pass"><input id="password" v-model="password" :type="visible?'text':'password'" :autocomplete="registering?'new-password':'current-password'" required :placeholder="registering?'至少 8 位，包含英文字母和数字':'请输入密码'">
 <button type="button" :title="visible?'隐藏密码':'显示密码'" @click="visible=!visible"><EyeOff v-if="visible"/><Eye v-else/></button></div>
-<template v-if="registering"><label for="repeat">确认密码</label><input id="repeat" v-model="repeat" type="password" autocomplete="new-password" required placeholder="再次输入密码"></template>
+<template v-if="registering"><label for="repeat">确认密码</label><input id="repeat" v-model="repeat" type="password" autocomplete="new-password" required placeholder="再次输入密码"><label for="invite">邀请码（仅受邀部署需要）</label><input id="invite" v-model="invite" type="password" autocomplete="off" placeholder="本机默认留空"></template>
 <div role="alert">{{error}}</div>
 <button class="primary" :disabled="busy">{{busy?'正在连接…':registering?'注册并进入工作台':'登录'}}<ArrowRight/></button>
-<div class="switch">{{registering?'已有账号？':'首次使用？'}}<button type="button" @click="registering=!registering;error=password=repeat='';visible=false">{{registering?'返回登录':'创建账号'}}</button></div>
+<div class="switch">{{registering?'已有账号？':'首次使用？'}}<button type="button" @click="registering=!registering;error=invite=password=repeat='';visible=false">{{registering?'返回登录':'创建账号'}}</button></div>
 </form>
 </main>
 <template v-else>

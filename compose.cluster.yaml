@@ -1,0 +1,23 @@
+services:
+  control:
+    image: redis:7-alpine
+    command: ["redis-server", "--save", "", "--appendonly", "no", "--maxmemory", "32mb", "--maxmemory-policy", "noeviction"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      timeout: 3s
+      retries: 15
+  api:
+    deploy:
+      replicas: 2
+    environment:
+      SESSION_SECRET: ${SESSION_SECRET:?Set a shared random secret}
+      METRICS_TOKEN: ${METRICS_TOKEN:?Set a separate random token}
+      CLUSTER_REDIS_URL: redis://control:6379/0
+      WORK_PER_MINUTE: "120"
+    depends_on:
+      control:
+        condition: service_healthy
+  web:
+    volumes:
+      - ./deploy/cluster.conf:/etc/nginx/conf.d/default.conf:ro
