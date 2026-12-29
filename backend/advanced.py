@@ -17,6 +17,8 @@ from backend.rerank_cache import BatchCache
 class Options(BaseModel):
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
     limit: int = Field(default=3, ge=1, le=10)
+    candidate_limit: int = Field(default=8, ge=1, le=20)
+    relative_floor: float = Field(default=.80, ge=0, le=1)
     threshold: float = Field(default=.50, ge=0, le=1)
     weight: float = Field(default=.70, ge=0, le=1)
     fusion: Literal["rrf","weighted"] = "rrf"
@@ -164,7 +166,11 @@ def retrieve(question, parts, options=None, *, cached=True, prune=True):
             hit["reason"] = "未命中所选通道"
         candidates.append(hit)
     candidates.sort(key=lambda h:(not h["reason"],h["exact"],h["score"],h["cosine"]), reverse=True)
-    shortlist = [h for h in candidates if not h["reason"]][:max(8,opts.limit)]
+    eligible = [h for h in candidates if not h["reason"]]
+    for rank, hit in enumerate(eligible, 1):
+        hit["fusion_rank"] = rank
+    shortlist = eligible[:max(opts.candidate_limit, opts.limit)]
+    trace["shortlisted"] = len(shortlist) if opts.rerank else None
     if opts.rerank and shortlist:
         try:
             rerank(parts[0].get("owner"), question, shortlist, opts, trace, cached=cached, prune=prune)
@@ -198,7 +204,7 @@ def retrieve(question, parts, options=None, *, cached=True, prune=True):
                 h["reason"] = "重复片段"
             elif len(trace["results"]) >= opts.limit:
                 h["reason"] = "超出 Top K"
-            elif trace["results"] and h["score"] < trace["results"][0]["score"]*.80:
+            elif trace["results"] and opts.relative_floor and h["score"] < trace["results"][0]["score"]*opts.relative_floor:
                 h["reason"] = "与首位得分差距过大"
             else:
                 trace["results"].append(h)
@@ -206,6 +212,7 @@ def retrieve(question, parts, options=None, *, cached=True, prune=True):
         for field in ("cosine","bm25","score","rrf","cross","fusion_score","required"):
             if h.get(field) is not None:
                 h[field] = round(h[field], 5)
+    trace["before_strict"] = len(trace["results"])
     if opts.strict:
         for h in trace["results"]:
             if not strong_evidence(h):

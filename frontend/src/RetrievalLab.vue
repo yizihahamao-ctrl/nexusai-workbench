@@ -5,25 +5,31 @@ import { ArrowRight, ChevronDown, FlaskConical, LoaderCircle, RotateCcw, Search,
 type Hit = {
   doc:number; part:number; page:number|null; body:string; name:string
   cosine:number; bm25:number; score:number; fusion_score?:number; matched:string[]
-  reason:string; cross?:number|null
+  reason:string; cross?:number|null; fusion_rank?:number; vector_rank?:number; lexical_rank?:number
 }
 type Trace = {
   query:string; rewritten:string; terms:string[]; removed:string[]
   count:number; elapsed_ms:number; reranker:string; warning:string
   rerank_stats?:{computed:number; hits:number; skipped:number}
   baseline:Hit[]; results:Hit[]; candidates:Hit[]
+  shortlisted:number|null; before_strict:number; control_warning?:string
 }
 const props = defineProps<{
   api:(path:string, init?:RequestInit)=>Promise<any>
   docs:{id:number,name:string}[]
 }>()
 const examples = ['太阳能板除尘需要留什么证明','足球比赛几个人','机器过热时留下什么信息']
+const cases = [
+  ['计划作业重新启用后会自动补上昨天漏掉的那次吗？','定时任务暂停'],
+  ['试用期间反响很差，谁能把软件退回原版？','版本灰度发布'],
+  ['灾备测试怎样判断找回来的业务信息对不对？','数据库恢复演练']
+]
 const defaults = () => ({
   fusion:'rrf', weight:0.7, threshold:0.5, limit:3, chunk_size:320, overlap:40,
-  rewrite:true, rerank:true, strict:false
+  rewrite:true, rerank:true, strict:false, candidate_limit:8, relative_floor:.8, controlled:false
 })
 const config = ref(defaults())
-const corpus = ref<'demo'|'mine'>('demo')
+const corpus = ref<'demo'|'mine'|'replay'>('demo')
 const doc = ref<number>()
 const text = ref(examples[0])
 const trace = ref<Trace>()
@@ -39,9 +45,20 @@ const body = computed(()=>JSON.stringify({
 }))
 const dirty = computed(()=>trace.value && snapshot.value!==body.value)
 const groups = computed(()=>[
-  {title:'原版检索', note:'固定分块 320 / 40', list:trace.value?.baseline??[]},
+  {title:ranWith.value.controlled?'同条件对照':'原版检索', note:ranWith.value.controlled?'候选 '+Math.max(8,ranWith.value.limit)+' · 首位比例 80%':'固定分块 320 / 40', list:trace.value?.baseline??[]},
   {title:'实验方案', note:ranWith.value.fusion==='rrf'?'RRF 融合':'加权融合', list:trace.value?.results??[]}
 ])
+const target = computed(()=>corpus.value==='replay' && cases.find(c=>c[0]===trace.value?.query)?.[1])
+function rank(list:Hit[]){
+  const i=list.findIndex(h=>h.name===target.value)
+  return i<0?'未命中':'第 '+(i+1)+' 位'
+}
+function replay(){
+  corpus.value='replay'
+  config.value={...defaults(),controlled:true,limit:5,candidate_limit:12,relative_floor:.65}
+  expanded.value=true
+  example(cases[0][0])
+}
 function position(hit:Hit){
   return (hit.page?'第 '+hit.page+' 页 · ':'')+'片段 '+hit.part
 }
@@ -99,14 +116,15 @@ onMounted(run)
     <form class="panel" @submit.prevent="run">
       <div class="line">
         <div class="tabs" role="group" aria-label="选择检索范围">
-          <button type="button" :aria-pressed="!mine" @click="corpus='demo'">示例库</button>
+          <button type="button" :aria-pressed="corpus==='demo'" @click="corpus='demo'">示例库</button>
+          <button type="button" :aria-pressed="corpus==='replay'" @click="replay">漏答复盘</button>
           <button type="button" :aria-pressed="mine" @click="corpus='mine'">我的知识库</button>
         </div>
         <select v-if="mine" v-model="doc" aria-label="选择文档范围" :disabled="empty">
           <option :value="undefined">全部文档</option>
           <option v-for="d in docs" :key="d.id" :value="d.id">{{d.name}}</option>
         </select>
-        <small v-else>16 篇合成文档，仅供检索测试</small>
+        <small v-else>{{corpus==='replay'?42:16}} 篇合成文档，仅供检索测试</small>
       </div>
       <div class="search">
         <input id="lab-query" type="search" aria-label="检索问题" v-model="text" placeholder="输入问题，比较两种检索方案" required maxlength="300">
@@ -115,7 +133,7 @@ onMounted(run)
         </button>
       </div>
       <div v-if="!mine" class="examples">
-        <button type="button" v-for="q in examples" :key="q" @click="example(q)">{{q}}</button>
+        <button type="button" v-for="q in corpus==='replay'?cases.map(c=>c[0]):examples" :key="q" @click="example(q)">{{q}}</button>
       </div>
       <div class="line tuning">
         <button type="button" :aria-expanded="expanded" aria-controls="lab-params" @click="expanded=!expanded">
@@ -126,6 +144,12 @@ onMounted(run)
       </div>
       <div v-show="expanded" id="lab-params">
         <div class="settings">
+          <label>重排候选数 <output>{{config.rerank?Math.max(config.limit,config.candidate_limit):'关闭'}}</output>
+            <input aria-label="重排候选数" type="range" min="1" max="20" v-model.number="config.candidate_limit" :disabled="!config.rerank">
+          </label>
+          <label>首位分数比例 <output>{{Math.round(config.relative_floor*100)}}%</output>
+            <input aria-label="首位分数比例" type="range" min="0" max="1" step=".05" v-model.number="config.relative_floor">
+          </label>
           <label>融合方式
             <select v-model="config.fusion">
               <option value="rrf">RRF 倒数排名融合</option>
@@ -149,12 +173,13 @@ onMounted(run)
           </label>
         </div>
         <div class="line">
+          <label><input type="checkbox" v-model="config.controlled">同条件对照</label>
           <label><input type="checkbox" v-model="config.rewrite">查询改写</label>
           <label><input type="checkbox" v-model="config.rerank">候选重排</label>
           <label><input type="checkbox" v-model="config.strict">严格筛选（知识问答）</label>
           <small>参数只用于本次对比，调整后请重新运行。</small>
         </div>
-        <small class="method">本地检索默认保留更多候选。知识问答会进一步过滤弱证据，全部过滤时不调用云端。完整短语命中优先保留。</small>
+        <small class="method">同条件对照只还原候选数与首位分数比例（8、80%），其余参数一致。候选数至少等于返回数量，比例为 0 时关闭相对过滤。</small>
         <small v-if="mine" class="method">实验最多处理 25,000 字和 250 个片段。超出范围时请选择较短的文档。</small>
       </div>
     </form>
@@ -180,7 +205,15 @@ onMounted(run)
             · 计算 {{trace.rerank_stats.computed}} 批 · 复用 {{trace.rerank_stats.hits}} 批 · 跳过 {{trace.rerank_stats.skipped}} 批
           </template>
         </small>
-        <p v-if="trace.warning" class="warning">{{trace.warning}}</p>
+        <p v-if="trace.warning || trace.control_warning" class="warning">{{trace.warning || trace.control_warning}}</p>
+        <div class="line noticeBox">
+          <strong>实验路径</strong> 召回 {{trace.candidates.length}}
+          <template v-if="trace.shortlisted!=null"> → 重排名单 {{trace.shortlisted}}</template>
+          → 初选 {{trace.before_strict}} → 返回 {{trace.results.length}}
+        </div>
+        <p v-if="target" class="method">目标《{{target}}》 · 对照{{rank(trace.baseline)}} → 实验{{rank(trace.results)}}
+          <span v-if="!trace.results.some(h=>h.name===target)"> · {{trace.candidates.find(h=>h.name===target)?.reason || '未进入召回集合'}}</span>
+        </p>
       </div>
       <div class="comparison">
         <div v-for="(group,idx) in groups" :key="idx" class="panel result" :class="{current:idx===1}">
@@ -204,6 +237,7 @@ onMounted(run)
             <span :class="hit.reason?'excluded':'accent'">{{hit.reason||'入选'}}</span>
           </summary>
           <div class="scores">
+            <span>向量排名 {{hit.vector_rank??'—'}} · 词法排名 {{hit.lexical_rank??'—'}} · 融合初排 {{hit.fusion_rank??'—'}}</span>
             <span>余弦 {{hit.cosine.toFixed(3)}}</span><span>BM25 {{hit.bm25.toFixed(3)}}</span>
             <span v-if="hit.fusion_score!=null">{{ranWith.fusion==='rrf'?'RRF':'加权融合'}} {{hit.fusion_score.toFixed(5)}}</span>
             <span v-if="hit.cross!=null">交叉编码 {{hit.cross.toFixed(3)}}</span>

@@ -12,7 +12,8 @@ from backend import advanced, retrieval
 
 class Experiment(advanced.Options):
     text: str = Field(min_length=1, max_length=300)
-    corpus: Literal["demo","mine"] = "demo"
+    corpus: Literal["demo","mine","replay"] = "demo"
+    controlled: bool = False
     doc: int | None = Field(default=None, ge=1)
     chunk_size: int = Field(default=320, ge=120, le=480)
     overlap: int = Field(default=40, ge=0, le=100)
@@ -38,11 +39,14 @@ def temporary(rows, owner, size=320, overlap=40, structured=False, known=()):
     return parts
 
 
-@lru_cache(maxsize=1)
-def examples():
-    from backend.benchmark import DATA
+@lru_cache(maxsize=2)
+def examples(corpus="demo"):
+    if corpus == "replay":
+        from backend.holdout import DATA
+    else:
+        from backend.benchmark import DATA
     rows = [(i+1,t,b) for i,(t,b,*_) in enumerate(DATA)]
-    return rows, temporary(rows, "demo")
+    return rows, temporary(rows, corpus)
 
 
 def compare(q, engine, docs, owner):
@@ -50,11 +54,11 @@ def compare(q, engine, docs, owner):
     text = q.text.strip()
     if not text:
         raise HTTPException(400, "请输入问题")
-    if q.corpus=="demo":
+    if q.corpus!="mine":
         if q.doc is not None:
             raise HTTPException(400, "示例库不接受个人文档编号")
-        rows, legacy = examples()
-        scope = "demo"
+        rows, legacy = examples(q.corpus)
+        scope = q.corpus
     else:
         scope = owner
         where = docs.c.owner == owner
@@ -72,6 +76,12 @@ def compare(q, engine, docs, owner):
     options = advanced.Options(**q.model_dump(include=set(advanced.Options.model_fields)))
     trace = advanced.retrieve(text,parts,options)
     # 实验室始终对查询打分，包括工作台的“摘要”快捷指令。
-    trace["baseline"] = retrieval.rank(text,legacy,limit=q.limit,strategy="hybrid",preview=False)
+    if q.controlled:
+        control = options.model_copy(update={"candidate_limit": 8, "relative_floor": .8})
+        ref = advanced.retrieve(text, parts, control)
+        trace["baseline"] = ref["results"]
+        trace["control_warning"] = ref["warning"]
+    else:
+        trace["baseline"] = retrieval.rank(text,legacy,limit=q.limit,strategy="hybrid",preview=False)
     trace["elapsed_ms"] = round((perf_counter()-start)*1000,2)
     return trace
