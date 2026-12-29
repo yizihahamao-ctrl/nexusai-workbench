@@ -3,6 +3,7 @@ import httpx
 from typing import Literal
 from fastapi.responses import StreamingResponse
 from backend import advanced, model, retrieval, workflow, lab
+from backend.traffic import Traffic, TrafficMiddleware
 from backend.grounding import citation_warning
 import os
 import re
@@ -139,6 +140,20 @@ async def local_write(request: Request, call_next):
     response = await call_next(request)
     response.headers["Cache-Control"] = "no-store"
     return response
+
+
+
+traffic = Traffic(int(os.getenv("AUTH_PER_MINUTE", "30")), int(os.getenv("MAX_ACTIVE_WORK", "4")))
+app.add_middleware(TrafficMiddleware, traffic=traffic)
+
+
+@app.get("/api/metrics", include_in_schema=False)
+def metrics(request: Request):
+    key = os.getenv("METRICS_TOKEN")
+    if not key or not secrets.compare_digest(request.headers.get("authorization", "").encode(),
+                                             ("Bearer " + key).encode()):
+        raise HTTPException(404)
+    return traffic.snapshot()
 
 
 @app.get("/api/health")

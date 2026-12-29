@@ -192,3 +192,15 @@ Set-Location ..
 ## 验证
 
 在根目录执行 `.venv/Scripts/python -m pytest -q`，集成测试使用临时数据库。在根目录运行 `.venv/Scripts/python browser_test.py`，使用独立临时数据库、8766 端口和 Edge 验证注册、退出、重新登录、刷新恢复、引用定位、智能体超限核对、评测切换、实验参数、跨页面操作和移动端宽度。
+
+## 单进程流量控制与排障
+
+[公开体验检索](https://yizihahamao-ctrl.github.io/yizihahamao-ctrl/demo.html)使用浏览器 BM25 和已发布的合成评测记录。完整工作台仍按本机模式运行。
+
+- 登录和注册共享进程级 60 秒滑动窗口，AUTH_PER_MINUTE 默认 30。所有尝试都占额度。上传、检索、对话、流式生成与 Agent 执行共享 MAX_ACTIVE_WORK 个名额，默认 4。两项均为正整数环境变量，重启生效。
+- 超限返回 429 和 Retry-After 秒数。客户端应等待后再试，有写入副作用的请求先核对状态。请求结束、异常或取消时释放名额。名额覆盖 ASGI 请求生命周期，不保证后台线程立即停止。
+- 在 API 响应中查 X-Request-ID，再按 request_id 查 JSON 日志。新增日志只记请求编号、分组、状态码、耗时、完成及限流标记。流开始后发生中断时同时检查 completed。默认服务器访问日志另行配置。
+- GET /api/metrics 默认隐藏。启动前通过环境变量设置独立 METRICS_TOKEN，使用 Authorization 请求头传入 Bearer 令牌。未配置或令牌不匹配返回 404。active 是当前工作请求数，counts 按分组与状态类别汇总，另计 limited、incomplete。work_p95_ms 按最近 256 个已接纳且完成响应体的工作请求取最近秩，包含错误响应，空时为 null。
+- 这些限制和计数重启即清空，同一进程用户共享配额。多副本需共享限流状态、会话密钥和集中监控。请勿直接将本机服务暴露到公网。
+
+运行 python -m pytest backend/test_traffic.py 验证窗口边界、流取消恢复与监控访问。
